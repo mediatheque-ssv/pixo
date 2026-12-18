@@ -146,7 +146,7 @@ body::before {
   background-size: 14px 14px;
   display: flex; align-items: center; justify-content: center;
 }
-.thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.thumb img, .thumb video { width: 100%; height: 100%; object-fit: contain; display: block; }
 .file-name {
   font-size: 14px; font-weight: 600; letter-spacing: -0.01em;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -246,12 +246,12 @@ body::before {
     <a class="nav-btn active" href="demaquia.html" role="tab" aria-selected="true">DémaquIA</a>
   </nav>
 
-  <p class="intro">Un outil pour démaquiller une image : repérer les traces d'IA cachées dans le fichier et les retirer.</p>
+  <p class="intro">Un outil pour démaquiller une image ou une vidéo : repérer les traces d'IA cachées dans le fichier et les retirer.</p>
 
   <!-- Drop zone -->
   <div class="drop-zone" id="drop-zone"
        role="button" tabindex="0"
-       aria-label="Importer une image à analyser"
+       aria-label="Importer une image ou une vidéo à analyser"
        onclick="document.getElementById('file-in').click()"
        onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();document.getElementById('file-in').click()}">
     <div class="drop-icon">
@@ -260,10 +260,10 @@ body::before {
         <line x1="7" y1="12" x2="17" y2="12"/>
       </svg>
     </div>
-    <div class="drop-label">Glissez une image ici ou cliquez pour parcourir</div>
-    <div class="drop-hint">JPG · PNG · WEBP</div>
+    <div class="drop-label">Glissez une image ou une vidéo ici ou cliquez pour parcourir</div>
+    <div class="drop-hint">JPG · PNG · WEBP · MP4 · MOV</div>
   </div>
-  <input type="file" id="file-in" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" style="display:none">
+  <input type="file" id="file-in" accept="image/jpeg,image/png,image/webp,video/mp4,video/quicktime,.jpg,.jpeg,.png,.webp,.mp4,.m4v,.mov" style="display:none">
 
   <!-- Résultat -->
   <div class="result" id="result">
@@ -276,7 +276,7 @@ body::before {
     </div>
 
     <div class="file-card">
-      <div class="thumb"><img id="thumb" alt=""></div>
+      <div class="thumb"><img id="thumb" alt=""><video id="thumb-video" muted playsinline preload="metadata" style="display:none"></video></div>
       <div>
         <div class="file-name" id="file-name"></div>
         <div class="file-meta" id="file-meta"></div>
@@ -300,10 +300,11 @@ body::before {
   <div class="info-box">
     <span class="label">// démaquia</span><br>
     L'outil repère la <span class="label">signature d'origine</span> que posent ChatGPT, Gemini ou Adobe Firefly, la mention « image générée par IA » qu'ajoute par exemple Meta AI, le <span class="label">prompt</span> (la consigne donnée à l'IA) laissé par Stable Diffusion ou ComfyUI.<br>
-    <span class="label">Retirer</span> efface ces traces d'IA et garde le reste (appareil photo, date, lieu…). L'image elle-même ne change pas.<br>
-    À savoir : une image sans ces informations n'est pas forcément vraie, une capture d'écran suffit à les effacer. Google cache aussi une marque invisible dans les pixels de ses images (SynthID) : l'outil ne peut ni la voir ni l'enlever.<br>
+    Ça marche aussi pour les <span class="label">vidéos</span> (MP4 et MOV).<br>
+    <span class="label">Retirer</span> efface ces traces d'IA et garde le reste (appareil photo, date, lieu…). L'image ou la vidéo elle-même ne change pas : elle n'est ni recompressée ni abîmée.<br>
+    À savoir : un fichier sans ces informations n'est pas forcément vrai, une capture d'écran ou un partage sur les réseaux sociaux suffit à les effacer. Google cache aussi une marque invisible dans les pixels de ses images et de ses vidéos (SynthID) : l'outil ne peut ni la voir ni l'enlever.<br>
     Pour vérifier qu'une signature d'origine est vraie : <a href="https://contentcredentials.org/verify" target="_blank" rel="noopener">contentcredentials.org/verify</a>.<br>
-    Tout se passe dans votre navigateur : <span class="label">aucune image n'est envoyée sur internet</span>.
+    Tout se passe dans votre navigateur : <span class="label">rien n'est envoyé sur internet</span>.
   </div>
 
 </div>
@@ -316,6 +317,7 @@ body::before {
 
 // ── État ─────────────────────────────────────────────────────────────────
 // cur = { name, url, w, h, orig: { bytes, report }, bytes, report, done, all, blob, outName }
+// Pour une vidéo : cur = { isVideo: true, file, size, name, url, w, h, report, done, all, blob, outName }
 let cur = null;
 
 // ── DOM ──────────────────────────────────────────────────────────────────
@@ -324,6 +326,7 @@ const fileInput = document.getElementById('file-in');
 const resultEl  = document.getElementById('result');
 const resultLbl = document.getElementById('result-label');
 const thumbEl   = document.getElementById('thumb');
+const thumbVid  = document.getElementById('thumb-video');
 const nameEl    = document.getElementById('file-name');
 const metaEl    = document.getElementById('file-meta');
 const verdictEl = document.getElementById('verdict');
@@ -369,6 +372,7 @@ const ICON = {
   clean: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 12.5 10 17 19 7"/></svg>',
 };
 const CAVEAT = 'Attention : ça ne prouve pas que l\'image est vraie. Une capture d\'écran ou un partage sur les réseaux sociaux suffit à effacer ces informations.';
+const CAVEAT_VIDEO = 'Attention : ça ne prouve pas que la vidéo est vraie. Une nouvelle exportation ou un partage sur les réseaux sociaux suffit à effacer ces informations.';
 
 // ── Import ───────────────────────────────────────────────────────────────
 dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('over'); });
@@ -384,17 +388,38 @@ changeBtn.addEventListener('click', () => fileInput.click());
 
 async function loadFile(file) {
   if (!file) return;
+  let video = null;
+  try { video = await PixoMeta.videoKind(file); } catch (e) {}
+  if (video) return loadVideo(file);
   let bytes;
   try { bytes = new Uint8Array(await file.arrayBuffer()); }
   catch (e) { toast('Impossible de lire ce fichier.', true); return; }
-  if (!PixoMeta.detectFormat(bytes)) { toast('Format non pris en charge : JPG, PNG ou WebP.', true); return; }
+  if (!PixoMeta.detectFormat(bytes)) { toast('Format non pris en charge : JPG, PNG, WebP, MP4 ou MOV.', true); return; }
   let report;
   try { report = await PixoMeta.analyze(bytes); }
   catch (e) { console.error(e); toast('Analyse impossible.', true); return; }
   if (cur && cur.url) URL.revokeObjectURL(cur.url);
   cur = { name: file.name, url: URL.createObjectURL(file), orig: { bytes, report }, bytes, report, done: false };
+  thumbVid.style.display = 'none'; thumbVid.removeAttribute('src'); thumbEl.style.display = '';
   thumbEl.src = cur.url;
   thumbEl.onload = () => { if (cur) { cur.w = thumbEl.naturalWidth; cur.h = thumbEl.naturalHeight; renderMeta(); } };
+  render();
+  dropZone.style.display = 'none';
+  resultEl.classList.add('visible');
+}
+
+// Vidéo : le fichier n'est pas chargé en entier, seuls ses blocs d'informations sont lus
+async function loadVideo(file) {
+  let report;
+  try { report = await PixoMeta.analyzeVideo(file); }
+  catch (e) { console.error(e); toast('Analyse impossible.', true); return; }
+  if (cur && cur.url) URL.revokeObjectURL(cur.url);
+  cur = { isVideo: true, file, size: file.size, name: file.name, url: URL.createObjectURL(file), report, done: false };
+  thumbEl.style.display = 'none'; thumbEl.removeAttribute('src');
+  thumbVid.style.display = '';
+  thumbVid.onloadedmetadata = () => { if (cur) { cur.w = thumbVid.videoWidth; cur.h = thumbVid.videoHeight; renderMeta(); } };
+  thumbVid.onerror = () => { thumbVid.style.display = 'none'; };     // format que le navigateur ne sait pas afficher : pas d'aperçu
+  thumbVid.src = cur.url + '#t=0.1';
   render();
   dropZone.style.display = 'none';
   resultEl.classList.add('visible');
@@ -404,26 +429,27 @@ async function loadFile(file) {
 function renderMeta() {
   nameEl.textContent = cur.done ? cur.outName : cur.name;
   nameEl.title = nameEl.textContent;
-  metaEl.textContent = [cur.report.formatLabel, cur.w ? cur.w + '×' + cur.h : '', fmtSize(cur.bytes.length)].filter(Boolean).join(' · ');
+  metaEl.textContent = [cur.report.formatLabel, cur.w ? cur.w + '×' + cur.h : '', fmtSize(cur.isVideo ? cur.size : cur.bytes.length)].filter(Boolean).join(' · ');
 }
 
 function render() {
   const r = cur.report;
   renderMeta();
-  resultLbl.textContent = cur.done ? 'Image nettoyée' : 'Image analysée';
+  const V = !!cur.isVideo, Thing = V ? 'Vidéo' : 'Image';
+  resultLbl.textContent = cur.done ? Thing + ' nettoyée' : Thing + ' analysée';
   let cls, title, lines = [], caveat = '';
   if (cur.done) {
     cls = 'clean'; title = 'Traces d\'IA retirées';
     lines.push(cur.all
-      ? 'Certaines traces étaient mélangées au reste : toutes les informations cachées ont été retirées. L\'image elle-même ne change pas.'
-      : 'L\'image elle-même ne change pas' + (r.groups.length ? ', et le reste est gardé (appareil, date, lieu…).' : '.'));
+      ? 'Certaines traces étaient mélangées au reste : toutes les informations cachées ont été retirées. ' + (V ? 'La vidéo' : 'L\'image') + ' elle-même ne change pas.'
+      : (V ? 'La vidéo' : 'L\'image') + ' elle-même ne change pas' + (r.groups.length ? ', et le reste est gardé (appareil, date, lieu…).' : '.'));
   } else if (r.ai.found) {
     cls = 'ia';
-    title = r.ai.generated ? 'Image générée par IA' : r.ai.edited ? 'Image retouchée avec l\'IA' : 'Traces d\'IA trouvées';
+    title = r.ai.generated ? Thing + ' générée par IA' : r.ai.edited ? Thing + ' retouchée avec l\'IA' : 'Traces d\'IA trouvées';
     lines.push((r.ai.tools.length ? 'Outil : ' + listFr(r.ai.tools) + '. ' : '') + 'C\'est indiqué dans les informations cachées du fichier.');
   } else {
     cls = 'meta'; title = 'Aucune trace d\'IA trouvée';
-    caveat = CAVEAT;
+    caveat = V ? CAVEAT_VIDEO : CAVEAT;
   }
   verdictEl.className = 'verdict ' + cls;
   verdictEl.innerHTML = '<div class="verdict-icon">' + ICON[cls] + '</div><div>' +
@@ -435,7 +461,7 @@ function render() {
   if (cur.done) {
     cleanBtn.disabled = false; cleanLbl.textContent = 'Télécharger à nouveau'; hintEl.textContent = cur.outName;
   } else if (r.ai.found) {
-    cleanBtn.disabled = false; cleanLbl.textContent = 'Retirer'; hintEl.textContent = 'L\'image elle-même ne change pas';
+    cleanBtn.disabled = false; cleanLbl.textContent = 'Retirer'; hintEl.textContent = (V ? 'La vidéo' : 'L\'image') + ' elle-même ne change pas';
   } else {
     cleanBtn.disabled = true; cleanLbl.textContent = 'Rien à retirer'; hintEl.textContent = '';
   }
@@ -447,6 +473,7 @@ function render() {
 cleanBtn.addEventListener('click', async () => {
   if (!cur) return;
   if (cur.done) { download(cur.blob, cur.outName); return; }
+  if (cur.isVideo) return cleanVideo();
   let res, report, all = false;
   try {
     res = await PixoMeta.stripAI(cur.bytes);
@@ -466,6 +493,29 @@ cleanBtn.addEventListener('click', async () => {
   render();
   toast('Traces d\'IA retirées, image téléchargée');
 });
+
+async function cleanVideo() {
+  let res, report, all = false;
+  cleanBtn.disabled = true;
+  try {
+    res = await PixoMeta.stripAIVideo(cur.file, false);
+    report = await PixoMeta.analyzeVideo(res.blob);
+    if (!res.changed || report.ai.found) {
+      res = await PixoMeta.stripAIVideo(cur.file, true);
+      report = await PixoMeta.analyzeVideo(res.blob);
+      all = true;
+    }
+  } catch (e) { console.error(e); cleanBtn.disabled = false; toast('Nettoyage impossible.', true); return; }
+  cleanBtn.disabled = false;
+  if (report.ai.found) { toast('Certaines traces n\'ont pas pu être retirées.', true); return; }
+  const ext = extOf(cur.name);
+  const okExt = res.format === 'mov' ? ['mov'] : ['mp4', 'm4v'];
+  const outName = baseOf(cur.name) + '_sans-ia.' + (okExt.includes(ext) ? ext : okExt[0]);
+  download(res.blob, outName);
+  Object.assign(cur, { report, done: true, all, blob: res.blob, outName });
+  render();
+  toast('Traces d\'IA retirées, vidéo téléchargée');
+}
 </script>
 </body>
 </html>

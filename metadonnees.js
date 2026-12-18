@@ -1,11 +1,17 @@
 /* ═══════════════════════════════════════════════════════════════════════════
-   Pixo — lecture et suppression des métadonnées d'images (JPEG, PNG, WebP)
+   Pixo — lecture et suppression des métadonnées d'images (JPEG, PNG, WebP) et de vidéos (MP4, MOV)
    Utilisé par demaquia.html et canvify.html. Aucune dépendance, rien n'est
    envoyé sur un serveur.
 
    PixoMeta.analyze(octets)  → Promise<rapport>   ce que contient l'image
    PixoMeta.strip(octets)    → { bytes, removed, format }   tout est retiré
    PixoMeta.stripAI(octets)  → Promise<idem>   seules les traces d'IA sont retirées
+
+   Vidéos (MP4, MOV) : le fichier n'est pas chargé en entier, seuls les blocs
+   de métadonnées sont lus ; la vidéo elle-même n'est jamais touchée.
+   PixoMeta.videoKind(fichier)           → Promise<'mp4' | 'mov' | null>
+   PixoMeta.analyzeVideo(fichier)        → Promise<rapport>   (même forme que analyze)
+   PixoMeta.stripAIVideo(fichier, tout)  → Promise<{ blob, removed, changed, format }>
 
    Suppression par liste blanche : on ne garde que ce qui sert à afficher
    l'image (pixels, profil couleur, orientation, animation). Tout le reste
@@ -97,8 +103,8 @@ function detectFormat(input) {
   if (b.length > 12 && startsWith(b, 0, 'RIFF') && startsWith(b, 8, 'WEBP')) return 'webp';
   return null;
 }
-const FORMAT_LABEL = { jpeg: 'JPEG', png: 'PNG', webp: 'WebP' };
-const FORMAT_MIME = { jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
+const FORMAT_LABEL = { jpeg: 'JPEG', png: 'PNG', webp: 'WebP', mp4: 'MP4', mov: 'MOV' };
+const FORMAT_MIME = { jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', mp4: 'video/mp4', mov: 'video/quicktime' };
 
 // Petit bloc EXIF qui ne contient que l'orientation (sinon une photo prise
 // en portrait s'afficherait couchée une fois nettoyée)
@@ -559,7 +565,7 @@ function boxes(b, s, e) {
     else if (len === 0) len = e - p;
     if (len < hdr || p + len > e) len = e - p;
     if (len < hdr) break;
-    out.push({ type, data: p + hdr, end: p + len });
+    out.push({ type, start: p, data: p + hdr, end: p + len });
     p += len;
   }
   return out;
@@ -1082,22 +1088,8 @@ async function analyzeWebp(b, R) {
   trailingGroup(R, b.length - riffEnd);
 }
 
-async function analyze(input) {
-  const b = toU8(input);
-  const format = detectFormat(b);
-  const R = newReport(b, format);
-  if (!format) { R.error = 'format non pris en charge (JPG, PNG ou WebP)'; return R; }
-  try {
-    if (format === 'jpeg') await analyzeJpeg(b, R);
-    else if (format === 'png') await analyzePng(b, R);
-    else await analyzeWebp(b, R);
-  } catch (e) { R.partial = true; }
-  // Dernier filet : le terme IPTC de l'IA générative ailleurs dans le fichier
-  if (!R.ai.generated && !R.ai.edited) {
-    const s = TDL1.decode(b.length > 4e7 ? b.subarray(0, 4e7) : b);
-    if (s.includes('compositeWithTrainedAlgorithmicMedia')) R.flag('edited', 'mention IPTC « complétée par IA »');
-    else if (s.includes('trainedAlgorithmicMedia')) R.flag('generated', 'mention IPTC « générée par IA »');
-  }
+// Fin commune de l'analyse (images et vidéos) : outil, couleurs, ordre, verdict
+function finishReport(R, removable) {
   const ai = R.ai;
   // Outil non nommé : on se rabat sur l'organisme qui a signé les Content Credentials
   if ((ai.generated || ai.edited || ai.other) && !ai.tools.length) for (const s of R.signers) { const t = toolOf(s); if (t) R.tool(t); }
@@ -1119,12 +1111,31 @@ async function analyze(input) {
   }
   const order = { ia: 0, perso: 1, tech: 2 };
   R.groups.sort((a, c) => order[a.tag] - order[c.tag]);
-  let stripped = null;
-  try { stripped = strip(b).bytes; } catch (e) {}
-  R.removable = stripped ? b.length - stripped.length : 0;
+  R.removable = removable;
   R.verdict = ai.found ? 'ia' : R.removable > 0 || R.groups.length ? 'meta' : 'clean';
   delete R.group; delete R.flag; delete R.tool; delete R.perso; delete R.keep;
   return R;
+}
+
+async function analyze(input) {
+  const b = toU8(input);
+  const format = detectFormat(b);
+  const R = newReport(b, format);
+  if (!format) { R.error = 'format non pris en charge (JPG, PNG ou WebP)'; return R; }
+  try {
+    if (format === 'jpeg') await analyzeJpeg(b, R);
+    else if (format === 'png') await analyzePng(b, R);
+    else await analyzeWebp(b, R);
+  } catch (e) { R.partial = true; }
+  // Dernier filet : le terme IPTC de l'IA générative ailleurs dans le fichier
+  if (!R.ai.generated && !R.ai.edited) {
+    const s = TDL1.decode(b.length > 4e7 ? b.subarray(0, 4e7) : b);
+    if (s.includes('compositeWithTrainedAlgorithmicMedia')) R.flag('edited', 'mention IPTC « complétée par IA »');
+    else if (s.includes('trainedAlgorithmicMedia')) R.flag('generated', 'mention IPTC « générée par IA »');
+  }
+  let stripped = null;
+  try { stripped = strip(b).bytes; } catch (e) {}
+  return finishReport(R, stripped ? b.length - stripped.length : 0);
 }
 
 // ── Retrait des seules traces d'IA ───────────────────────────────────────
@@ -1288,7 +1299,257 @@ async function stripAI(input) {
   return { bytes, removed: b.length - bytes.length, format, changed: !same };
 }
 
-const API = { analyze, strip, stripAI, detectFormat, mime: f => FORMAT_MIME[f] || '', version: '1.1' };
+// ── Vidéos (MP4, M4V, MOV) ───────────────────────────────────────────────
+// Les traces d'IA d'une vidéo sont rangées dans des blocs à part : signature
+// C2PA, fiche XMP, étiquettes « logiciel » et « commentaire ». On ne lit que
+// ces blocs, jamais la vidéo elle-même (le fichier n'est pas chargé en entier).
+// Un bloc effacé devient un bloc vide « free » de la MÊME taille : rien ne
+// bouge dans le fichier, donc la vidéo n'est ni recompressée ni décalée.
+const MP4_UUID_C2PA = [0xD8, 0xFE, 0xC3, 0xD6, 0x1B, 0x0E, 0x48, 0x3C, 0x92, 0x97, 0x58, 0x28, 0x87, 0x7E, 0xC4, 0x81];
+const MP4_UUID_XMP = [0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC];
+// Fichiers de la même famille que le MP4, mais qui sont des images
+const MP4_IMAGE_BRANDS = /^(heic|heix|heim|heis|hevc|hevx|mif1|msf1|avif|avis|crx )$/;
+const MP4_MAX_BOX = 4e8;       // un bloc de métadonnées plus gros n'est pas lu
+const MP4_MAX_TOP = 5000;      // nombre de blocs de premier niveau parcourus
+const GEN_CLAIM = /g[ée]n[ée]r|created|made|cr[ée][ée]|produit|powered|rendered|synth/i;
+const sameBytes = (b, p, ref) => ref.every((v, i) => b[p + i] === v);
+
+async function readBytes(file, s, e) { return new Uint8Array(await file.slice(s, e).arrayBuffer()); }
+
+// 'mp4', 'mov' ou null (pas une vidéo reconnue)
+async function videoKind(file) {
+  if (!file || typeof file.slice !== 'function' || file.size < 16) return null;
+  const h = await readBytes(file, 0, 12);
+  if (!startsWith(h, 4, 'ftyp')) return null;
+  const brand = ascii(h, 8, 4);
+  if (MP4_IMAGE_BRANDS.test(brand)) return null;
+  return brand === 'qt  ' ? 'mov' : 'mp4';
+}
+
+// Blocs de premier niveau, lus un par un (16 octets chacun)
+async function mp4Top(file) {
+  const out = [];
+  let p = 0;
+  while (p + 8 <= file.size && out.length < MP4_MAX_TOP) {
+    const h = await readBytes(file, p, Math.min(p + 16, file.size));
+    let len = u32be(h, 0), hdr = 8;
+    const type = ascii(h, 4, 4);
+    if (len === 1) { if (h.length < 16) break; len = u32be(h, 8) * 4294967296 + u32be(h, 12); hdr = 16; }
+    else if (len === 0) len = file.size - p;
+    if (len < hdr) break;
+    if (p + len > file.size) len = file.size - p;
+    out.push({ type, start: p, end: p + len, hdr });
+    p += len;
+  }
+  return out;
+}
+
+// On ne charge que les blocs qui peuvent contenir des informations cachées
+async function mp4Parts(file) {
+  const parts = [];
+  let partial = false;
+  for (const t of await mp4Top(file)) {
+    if (!/^(uuid|moov|meta|udta)$/.test(t.type)) continue;
+    if (t.end - t.start > MP4_MAX_BOX) { partial = true; continue; }
+    const b = await readBytes(file, t.start, t.end);
+    parts.push({ off: t.start, b, box: { type: t.type, start: 0, data: t.hdr, end: b.length } });
+  }
+  parts.partial = partial;
+  return parts;
+}
+
+// Le bloc C2PA : identifiant (16) + version (4) + « manifest » + décalage (8) + JUMBF
+function mp4Jumbf(b, x) {
+  let p = x.data + 20, q = p;
+  while (q < x.end && b[q] !== 0) q++;
+  const purpose = ascii(b, p, q - p);
+  p = q + 1 + (purpose === 'manifest' ? 8 : 0);
+  for (let t = 0; t < 40 && p + t + 8 <= x.end; t++) {
+    if (startsWith(b, p + t + 4, 'jumb')) return b.subarray(p + t, x.end);
+  }
+  return null;
+}
+
+// Étiquettes texte : { nom affiché, sorte }  (s logiciel, c commentaire, t titre, p personne, g lieu, a appareil, d date, r droits)
+function mp4Label(key) {
+  const k = String(key).toLowerCase();
+  if (/^(©too|©swr|©enc)$|software|encoder/.test(k)) return { label: 'Logiciel', kind: 's' };
+  if (/^(©cmt)$|comment/.test(k)) return { label: 'Commentaire', kind: 'c' };
+  if (/^(©des|desc|ldes|dscp)$|description/.test(k)) return { label: 'Description', kind: 'c' };
+  if (/^(©nam|titl)$|title/.test(k)) return { label: 'Titre', kind: 't' };
+  if (/^(©art|©aut|auth|perf)$|author|artist/.test(k)) return { label: 'Auteur', kind: 'p' };
+  if (/^©xyz$|location|gps/.test(k)) return { label: 'Position GPS', kind: 'g' };
+  if (/^(©mak|©mod)$|\.make$|\.model$/.test(k)) return { label: 'Appareil', kind: 'a' };
+  if (/^©day$|creationdate/.test(k)) return { label: 'Créée le', kind: 'd' };
+  if (/^(©cpy|cprt)$|copyright/.test(k)) return { label: 'Droits', kind: 'r' };
+  return null;
+}
+// Ce texte déclare-t-il de l'IA ?
+function mp4AiText(L, text) {
+  if (L.kind === 's') return !!toolOf(text);
+  if (L.kind === 'c' || L.kind === 't') return MJ_JOB.test(text) || isGenParams(text) || (GEN_CLAIM.test(text) && !!toolOf(text));
+  return false;
+}
+function mp4TextItem(R, L, text) {
+  if (L.kind === 's') return softwareItem(R, L.label, text, 'Vidéo');
+  if (L.kind === 'c' || L.kind === 't') {
+    if (MJ_JOB.test(text) || isGenParams(text)) return descItem(R, text);
+    if (GEN_CLAIM.test(text) && toolOf(text)) { R.tool(toolOf(text)); R.flag('other', 'Vidéo : ' + clean(text)); return { k: L.label, v: text, ia: true }; }
+    return { k: L.label, v: text, long: L.kind === 'c' };
+  }
+  if (L.kind === 'p') { R.perso('nom'); return { k: L.label, v: text, perso: true }; }
+  if (L.kind === 'a') { R.perso('appareil'); return { k: L.label, v: text, perso: true }; }
+  if (L.kind === 'g') { R.perso('position GPS'); return { k: L.label, v: text, perso: true }; }
+  if (L.kind === 'd') return { k: L.label, v: isoDate(text) };
+  return { k: L.label, v: text };
+}
+
+// Réécrit une fiche XMP plus courte au même endroit (on complète par des espaces)
+function mp4PutXml(b, from, to, xml) {
+  const cap = to - from, k = xml.lastIndexOf('<?xpacket end');
+  const head = TE.encode(k >= 0 ? xml.slice(0, k) : xml), tail = TE.encode(k >= 0 ? xml.slice(k) : '');
+  const pad = cap - head.length - tail.length;
+  if (pad < 0) return false;
+  b.set(head, from);
+  b.fill(0x20, from + head.length, from + head.length + pad);
+  b.set(tail, from + head.length + pad);
+  return true;
+}
+
+// mode : null = lecture seule, 'ai' = on efface les traces d'IA, 'all' = on efface tout ce qui est caché
+function mp4Scan(R, parts, mode) {
+  const ctx = { changed: 0, blanked: 0 };
+  const blank = (b, x) => {
+    b.set([0x66, 0x72, 0x65, 0x65], x.start + 4);      // « free »
+    b.fill(0, x.data, x.end);
+    ctx.changed++; ctx.blanked += x.end - x.start;
+  };
+  const textItems = [];
+  let textSize = 0;
+  const c2pa = [];
+
+  function xmpAt(b, x, from) {
+    const xml = TD8.decode(b.subarray(from, x.end));
+    xmpGroup(R, xml, x.end - x.start);
+    if (mode === 'all') return blank(b, x);
+    if (mode === 'ai') {
+      const r = xmpStripAI(xml);
+      if (!r.changed) return;
+      if (mp4PutXml(b, from, x.end, r.xml)) ctx.changed++; else blank(b, x);
+    }
+  }
+  function text(b, x, key, str) {
+    const L = mp4Label(key);
+    const s = clean(str);
+    if (!L || !s) return;
+    textItems.push(mp4TextItem(R, L, s));
+    textSize += x.end - x.start;
+    if (mode === 'ai' && mp4AiText(L, s)) blank(b, x);
+  }
+  function udtaAtom(b, x) {
+    if (x.type === 'XMP_') return xmpAt(b, x, x.data);
+    const n = x.end - x.data;
+    if (x.type.charCodeAt(0) === 0xA9 && n >= 4) {                 // QuickTime : taille (2) + langue (2) + texte
+      const len = u16be(b, x.data);
+      text(b, x, x.type, decodeText(b.subarray(x.data + 4, Math.min(x.end, x.data + 4 + len))));
+    } else if (/^(titl|dscp|auth|cprt|perf)$/.test(x.type) && n > 6) {   // 3GPP : version (4) + langue (2) + texte
+      text(b, x, x.type, decodeText(b.subarray(x.data + 6, x.end)).replace(/^\uFEFF/, ''));
+    }
+  }
+  const metaStart = (b, x) => (ascii(b, x.data + 4, 4) === 'hdlr' ? x.data : x.data + 4);
+  function metaBox(b, x, depth) {
+    const kids = boxes(b, metaStart(b, x), x.end), keys = [];
+    const kb = kids.find(c => c.type === 'keys');
+    if (kb) {
+      for (let i = 0, p = kb.data + 8, n = u32be(b, kb.data + 4); i < n && p + 8 <= kb.end; i++) {
+        const len = u32be(b, p);
+        if (len < 8) break;
+        keys.push(TD8.decode(b.subarray(p + 8, Math.min(p + len, kb.end))));
+        p += len;
+      }
+    }
+    for (const c of kids) {
+      if (c.type === 'xml ' && /\bAISystemUsed|trainedAlgorithmicMedia/.test(TDL1.decode(b.subarray(c.data, c.end)))) { R.flag('generated', 'mention IPTC « générée par IA »'); if (mode === 'ai') blank(b, c); }
+      if (c.type !== 'ilst') continue;
+      for (const it of boxes(b, c.data, c.end)) {
+        const d = boxes(b, it.data, it.end).find(q => q.type === 'data');
+        if (!d || d.end - d.data < 8 || (u32be(b, d.data) & 0xFFFFFF) !== 1) continue;     // 1 = texte
+        const num = u32be(b, it.start + 4);
+        const key = keys.length && num >= 1 && num <= keys.length ? keys[num - 1] : it.type;
+        text(b, it, key, TD8.decode(b.subarray(d.data + 8, d.end)));
+      }
+    }
+  }
+  function walk(b, x, depth) {
+    if (depth > 8) return;
+    if (x.type === 'meta') return metaBox(b, x, depth);
+    for (const c of boxes(b, x.data, x.end)) {
+      if (c.type === 'udta' || c.type === 'meta') { if (mode === 'all') blank(b, c); else walk(b, c, depth + 1); }
+      else if (c.type === 'trak') walk(b, c, depth + 1);
+      else if (x.type === 'udta') udtaAtom(b, c);
+    }
+  }
+
+  for (const { b, box } of parts) {
+    if (box.type === 'uuid') {
+      if (sameBytes(b, box.data, MP4_UUID_C2PA)) c2pa.push({ b, box, jumbf: mp4Jumbf(b, box) });
+      else if (sameBytes(b, box.data, MP4_UUID_XMP)) xmpAt(b, box, box.data + 16);
+      else if (mode && /trainedAlgorithmicMedia/.test(TDL1.decode(b))) { R.flag('generated', 'mention IPTC « générée par IA »'); blank(b, box); }
+    } else if (box.type === 'moov') walk(b, box, 0);
+    else if (mode === 'all') blank(b, box);
+    else walk(b, box, 0);
+  }
+
+  // Signature C2PA : lue en entier, effacée (avec ses blocs d'accompagnement) si elle déclare de l'IA
+  const withJumbf = c2pa.filter(c => c.jumbf);
+  for (const c of withJumbf) c2paGroup(R, c.jumbf, c.box.end - c.box.start);
+  if (c2pa.length && !withJumbf.length) c2paGroup(R, null, c2pa[0].box.end - c2pa[0].box.start);
+  if (mode === 'all' || (mode === 'ai' && withJumbf.some(c => jumbfIsAI(c.jumbf)))) for (const c of c2pa) blank(c.b, c.box);
+
+  if (textItems.length) R.group({ title: 'Textes intégrés', size: textSize, items: textItems });
+  // Dernier filet : le terme IPTC de l'IA générative ailleurs dans les blocs lus
+  if (!R.ai.generated && !R.ai.edited) {
+    for (const { b } of parts) {
+      const s = TDL1.decode(b.length > 4e7 ? b.subarray(0, 4e7) : b);
+      if (s.includes('compositeWithTrainedAlgorithmicMedia')) { R.flag('edited', 'mention IPTC « complétée par IA »'); break; }
+      if (s.includes('trainedAlgorithmicMedia')) { R.flag('generated', 'mention IPTC « générée par IA »'); break; }
+    }
+  }
+  return ctx;
+}
+
+function mp4Blob(file, parts, kind) {
+  const pieces = [];
+  let pos = 0;
+  for (const p of parts) {
+    if (p.off > pos) pieces.push(file.slice(pos, p.off));
+    pieces.push(p.b);
+    pos = p.off + p.b.length;
+  }
+  if (pos < file.size) pieces.push(file.slice(pos));
+  return new Blob(pieces, { type: FORMAT_MIME[kind] });
+}
+
+async function analyzeVideo(file) {
+  const kind = await videoKind(file);
+  const R = newReport({ length: file ? file.size : 0 }, kind || 'mp4');
+  if (!kind) { R.error = 'format non pris en charge (MP4 ou MOV)'; return finishReport(R, 0); }
+  try { mp4Scan(R, await mp4Parts(file), null); } catch (e) { R.partial = true; }
+  return finishReport(R, R.groups.reduce((n, g) => n + (g.size || 0), 0));
+}
+
+// Retire les traces d'IA (all = false) ou toutes les informations cachées (all = true)
+async function stripAIVideo(file, all) {
+  const kind = await videoKind(file);
+  if (!kind) throw new Error('format non pris en charge (MP4 ou MOV)');
+  const parts = await mp4Parts(file);
+  const ctx = mp4Scan(newReport({ length: file.size }, kind), parts, all ? 'all' : 'ai');
+  const blob = ctx.changed ? mp4Blob(file, parts, kind) : new Blob([file], { type: FORMAT_MIME[kind] });
+  return { blob, removed: ctx.blanked, format: kind, changed: ctx.changed > 0 };
+}
+
+const API = { analyze, strip, stripAI, detectFormat, mime: f => FORMAT_MIME[f] || '', version: '1.2',
+  videoKind, analyzeVideo, stripAIVideo };
 if (typeof module !== 'undefined' && module.exports) module.exports = API;
 else root.PixoMeta = API;
 })(typeof self !== 'undefined' ? self : this);
